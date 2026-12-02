@@ -16,7 +16,7 @@ TRSS-Yunzai QQBot 适配器 插件
 
 | 使用上区别 | `main` 分支 | `sdk-1.0.3` 分支 |
 | --- | --- | --- |
-| 底层依赖 | `qq-official-bot@1.3.0` | `qq-official-bot@1.0.3` |
+| 底层依赖 | `qq-official-bot@1.3.4` | `qq-official-bot@1.0.3` |
 | 安装/更新依赖 | 第一次拉取后要 `pnpm install` | 跟着老版本走，不用动 |
 | 收/发普通消息 | 正常 | 正常 |
 | 收/发 Markdown / 按钮 | 已适配 | 已稳定使用 |
@@ -24,7 +24,7 @@ TRSS-Yunzai QQBot 适配器 插件
 
 > **跟官方新版同步用 `main`**（推荐）；**云崽依赖锁死在 1.0.3 时再切 `sdk-1.0.3`**
 
-> `main` 优先使用 SDK 1.3.0 的消息、富媒体和群管理能力；适配器仅保留旧插件调用兼容、平台异常重试与上传失败回退。
+> `main` 优先使用 SDK 1.3.4 的消息、富媒体和群管理能力；适配器仅保留旧插件调用兼容、平台异常重试与上传失败回退。
 
 ### 切换分支方法
 
@@ -158,6 +158,7 @@ pnpm install                # 让依赖版本对上
       - 缺点: 没有缓存所以有些没统计
 24. 单聊和群聊富媒体已接入官方分片上传接口：分片会按平台下发配置自动重试，整轮失败默认重新申请上传任务 2 次；群聊 Markdown 默认开启图片转存结果校验，遇到 `304010` 或 `40034004` 时会保留原图片地址并退避重发 3 次。HTTP(S) 图片直链不会重新托管到图床。
 25. 群消息会把 `author.member_role` 完整映射到 `e.role/e.member_role`、`e.sender` 和 `e.member`，同时提供 `is_owner/is_admin/is_member`；机器人群内状态会自动缓存到 `e.group.bot_state`，并提供 `bot_member_openid/bot_joined_at/bot_allow_proactive_msg/bot_recv_msg_setting`。可通过 `e.group.refreshBotState()` 或 `Bot.refreshGroupBotState(group_openid)` 主动刷新。
+26. 官方 2026-11-21 适配：私聊发送没有自带被动上下文时，自动回填该用户最近一条消息的 `msg_id` 作为被动回复——群消息发送者可被私聊回复（需好友关系且 user_openid 必须是该群消息发送者，60 分钟内有效，与群内回复共用次数上限）；机器人开发者（机器人账号管理员）担任群主/管理员的群，单条群消息被动回复上限由 5 次提升至 50 次。被动回复失败（次数用尽/过期/越权/非好友 40054004 等官方错误码）会自动摘掉上下文转主动消息重发。
 
 ## 安装教程
 
