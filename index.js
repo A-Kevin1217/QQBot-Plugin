@@ -43,6 +43,7 @@ import {
 } from './lib/groupRole.js'
 import { buildMuteRequests } from './lib/groupMute.js'
 import { buildRemoveMemberRequests } from './lib/groupMembers.js'
+import { rememberPassiveMsgId, pickPassiveMsgId } from './lib/passiveReply.js'
 import {
   cacheRemoteMedia,
   cleanupMediaFiles,
@@ -559,6 +560,23 @@ function replaceUrlsDeep (value, replacements) {
 const IMG_BED_UPLOAD_TIMEOUT_MS = 15000
 
 /**
+ * 被动回复失败错误码（官方 2026-11-21 版发送消息接口错误码表）：
+ * 命中即摘掉 msg_id/event_id 转主动消息重发一次。
+ *
+ * - 22007 / 40034128  被动回复时间或次数超限（群消息 60 分钟 5 次，开发者任群主/管理员 50 次；单聊 60 分钟 4 次）
+ * - 304103 / 40034005 消息 ID / msg_id 已过期
+ * - 40034024          msg_id 无效或越权（群消息私聊回复必须用该群消息发送者自己的 msg_id）
+ * - 40034025 / 40034026 event_id 无效 / 已过期
+ * - 40054004 / 40054006 无好友关系 / 好友关系校验失败（群消息私聊回复要求好友关系）
+ * - 40054005          msg_seq 去重冲突（SDK 随机 seq 碰撞概率极低，转主动重发可救回）
+ * - 40184001          无好友关系（user info 接口口径，防御性保留）
+ */
+const PASSIVE_REPLY_FALLBACK_CODES = new Set([
+  '22007', '304103', '40034005', '40034024', '40034025', '40034026', '40034128',
+  '40054004', '40054005', '40054006', '40184001'
+])
+
+/**
  * Markdown 图片的最大边长（像素）。
  *
  * 平台的 markdown 图片是「服务端下载转存」，对体量比富媒体敏感得多：超出后返回
@@ -577,7 +595,7 @@ if (config.imageLength) {
   }
 }
 const userIdCache = {}
-/** 群名补拉：进行中的任务（key: ${self_id}/${group_id}），避免同一群并发重复请求 */
+/** 群名补拉：进行中的任务（key: `${self_id}/${group_id}`），避免同一群并发重复请求 */
 const groupNamePending = new Map()
 /** 群名补拉失败冷却（key 同上 → 时间戳），无权限的 appid 不至于每条群消息都撞一次接口 */
 const groupNameFailAt = new Map()
@@ -600,6 +618,9 @@ const adapter = new class QQBotAdapter {
 
     this.sep = ":"
     this.callbackEventCache = new Map()
+    // 用户被动回复上下文：该用户最近一条消息的 msg_id（群/单聊消息均 60 分钟内有效），
+    // 私聊发送没有自带上下文时回填，实现「群消息私聊回复」（官方 2026-11-21）
+    this.passiveMsgIdCache = new Map()
     this.noticeEventCache = new Set()
     this.recallMessageCache = new Map()
     this.messageIndexCache = new Map()
@@ -945,7 +966,7 @@ const adapter = new class QQBotAdapter {
       const start = Date.now()
       try {
         // 单层图床必须有超时：beds 是串行回退，telegra.ph 等站点在国内可能一直挂到
-        // socket 默认超时，把被动回复的 5 分钟窗口和 5 次机会全部吃光，消息发不出去。
+        // socket 默认超时，把被动回复的 60 分钟窗口和 5/50 次机会全部吃光，消息发不出去。
         const timeout = new Promise((_, reject) => {
           const timer = setTimeout(
             () => reject(new Error(`图床上传超时(${IMG_BED_UPLOAD_TIMEOUT_MS}ms)`)),
@@ -2345,6 +2366,15 @@ const adapter = new class QQBotAdapter {
         data.event_id
       )
       event.event_id = cachedEventId || currentCallbackEventId || dataEventId
+    }
+    // 官方 2026-11-21：群消息 msg_id 可用于单聊消息接口（POST /v2/users/{user_openid}/messages），
+    // 私聊回复该群消息的发送者（需好友关系，60 分钟内有效，与群内回复共用次数上限）。
+    // 没有自带被动上下文时，回填该用户最近一条消息的 msg_id（群/单聊消息均 60 分钟内有效）。
+    // 平台校验失败（次数用尽、过期、越权、非好友等）时由 sendRegularMessage 兜底摘掉转主动重发。
+    if (!event.event_id && !event.id && data.self_id && data.user_id) {
+      const userId = this.stripSelfPrefix(data.self_id, data.user_id)
+      const passiveMsgId = pickPassiveMsgId(this.passiveMsgIdCache, { selfId: data.self_id, userId })
+      if (passiveMsgId) event.id = passiveMsgId
     }
     if (data.smallbtn) event.smallbtn = true
     if (data.stream === undefined) data.stream = config.stream
@@ -4389,6 +4419,14 @@ const adapter = new class QQBotAdapter {
     }
     data.platform = 'QQ-private'
     Bot.makeLog('info', `好友消息：[${data.user_id}] ${data.raw_message}`, data.self_id)
+    // 记录该发送者最近一条单聊消息的 msg_id：60 分钟内可用于单聊被动回复（接口头部口径 60 分钟/4 次）。
+    // 同一用户后到的消息会覆盖缓存，保证私聊回复锚点始终是最近一条消息。
+    rememberPassiveMsgId(this.passiveMsgIdCache, {
+      selfId: data.self_id,
+      userId: event.sender.user_id,
+      msgId: data.message_id,
+      kind: 'friend'
+    })
     data.sendInputNotify = input_second => this.sendInputNotify(data, input_second)
     if (config.autoInputNotify) {
       this.sendInputNotify(data, 30)
@@ -4439,6 +4477,14 @@ const adapter = new class QQBotAdapter {
     const filterLog = config.filterLog?.[data.self_id] || []
     let logStat = filterLog.includes(_.trim(data.raw_message)) ? 'debug' : 'info'
     Bot.makeLog(logStat, `群消息：[${data.group_id}, ${data.user_id}] ${data.raw_message}`, data.self_id)
+    // 官方 2026-11-21：记录该发送者最近一条群消息的 msg_id，60 分钟内可用于
+    // 群内被动回复与私聊被动回复（两者共用次数上限，机器人开发者任群主/管理员时上限 5→50 次）
+    rememberPassiveMsgId(this.passiveMsgIdCache, {
+      selfId: data.self_id,
+      userId: event.sender.user_id,
+      msgId: data.message_id,
+      kind: 'group'
+    })
     data.sendInputNotify = input_second => this.sendInputNotify(data, input_second)
     if (config.autoInputNotify) {
       this.sendInputNotify(data, 30)
@@ -5347,7 +5393,7 @@ const adapter = new class QQBotAdapter {
             return sendCurrentMessage()
           }
           const hasPassiveContext = Boolean(buildResult.messagePayload?.msg_id || buildResult.messagePayload?.event_id)
-          if (hasPassiveContext && ['22007', '40034025', '40034128'].includes(code)) {
+          if (hasPassiveContext && PASSIVE_REPLY_FALLBACK_CODES.has(code)) {
             logger.warn(`被动回复失败(code(${code}))，正在尝试通过主动消息发送`)
             delete buildResult.messagePayload.msg_id
             delete buildResult.messagePayload.event_id
