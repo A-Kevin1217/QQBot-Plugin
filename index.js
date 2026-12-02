@@ -577,6 +577,11 @@ if (config.imageLength) {
   }
 }
 const userIdCache = {}
+/** 群名补拉：进行中的任务（key: ${self_id}/${group_id}），避免同一群并发重复请求 */
+const groupNamePending = new Map()
+/** 群名补拉失败冷却（key 同上 → 时间戳），无权限的 appid 不至于每条群消息都撞一次接口 */
+const groupNameFailAt = new Map()
+const GROUP_NAME_RETRY_MS = 10 * 60 * 1000
 const markdown_template = await importJS('Model/template/markdownTemplate.js', 'default')
 const TmplPkg = await importJS('templates/index.js')
 
@@ -3649,6 +3654,61 @@ const adapter = new class QQBotAdapter {
   }
 
   /**
+   * 补拉群名并写进 `gl` 缓存（`group_name` / `name`）。
+   *
+   * 官方群消息事件（GROUP_AT_MESSAGE_CREATE）只带 group_openid，不带群名；
+   * qq-official-bot 的 GroupMessageEvent 虽然声明了 group_name，但解析时从不赋值。
+   * 群名只能走 GET /v2/groups/{group_openid}/info（GroupInfo.group_name）。
+   * 失败（无权限 / 非白名单）按 10 分钟冷却，返回空串，调用方自行降级。
+   */
+  async ensureGroupName(id, group_id) {
+    if (!id || !group_id) return ''
+    const groupId = String(group_id)
+    if (groupId.startsWith('qg_')) return ''
+    const openid = this.toGroupManageOpenid(id, groupId)
+    const groupKey = `${id}${this.sep}${openid}`
+    const cached = Bot[id]?.gl?.get?.(groupId)?.group_name || Bot[id]?.gl?.get?.(groupKey)?.group_name
+    if (cached) return cached
+    const cacheKey = `${id}/${openid}`
+    const failedAt = groupNameFailAt.get(cacheKey)
+    if (failedAt && Date.now() - failedAt < GROUP_NAME_RETRY_MS) return ''
+    if (groupNamePending.has(cacheKey)) return groupNamePending.get(cacheKey)
+    const task = (async () => {
+      let timer
+      try {
+        const timeout = new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('timeout')), 3000)
+        })
+        const info = await Promise.race([this.getGroupInfo(id, openid), timeout])
+        clearTimeout(timer)
+        const name = String(info?.group_name || '').trim()
+        if (!name) return ''
+        const prev = Bot[id]?.gl?.get?.(groupId) || {}
+        await Bot[id].gl.set(groupId, {
+          ...prev,
+          group_id: groupId,
+          group_name: name,
+          name: prev.name || name,
+          ...(info.group_member_num ? { group_member_num: info.group_member_num } : {}),
+          ...(info.group_class_text ? { group_class_text: info.group_class_text } : {}),
+          ...(Array.isArray(info.group_tags) && info.group_tags.length ? { group_tags: info.group_tags } : {})
+        })
+        groupNameFailAt.delete(cacheKey)
+        return name
+      } catch (err) {
+        groupNameFailAt.set(cacheKey, Date.now())
+        Bot.makeLog('debug', [`补拉群名失败 ${openid}：${err?.message || err}`], id)
+        return ''
+      } finally {
+        clearTimeout(timer)
+        groupNamePending.delete(cacheKey)
+      }
+    })()
+    groupNamePending.set(cacheKey, task)
+    return task
+  }
+
+  /**
    * 获取用户基本信息（GET /v2/users/{user_openid}/info，官方 2026-11-16 新增，10 QPS）。
    *
    * 返回 { union_openid, username, avatar, allow_proactive_msg }：
@@ -4224,6 +4284,9 @@ const adapter = new class QQBotAdapter {
       group_id: groupOpenid,
       platform: 'QQ-group'
     }
+    // 群名：官方事件不带，由 ensureGroupName 补进缓存；除 group_name 外再暴露 name，
+    // 兼容模板变量 {{e.group?.name}}
+    if (i.group_name && !i.name) i.name = i.group_name
     const openid = value => this.toGroupManageOpenid(id, value)
     return {
       ...i,
@@ -4388,6 +4451,8 @@ const adapter = new class QQBotAdapter {
     await this.setFriendMap(data)
     await this.setGroupMap(data)
     await this.refreshGroupBotState(data.self_id, data.group_id)
+    // 官方事件不带群名，首次见到该群时补拉一次（失败冷却 10 分钟，不阻塞后续逻辑）
+    await this.ensureGroupName(data.self_id, data.group_id)
     data.group = this.pickGroup(data.self_id, data.group_id)
     data.member = {
       ...this.pickMember(data.self_id, data.group_id, data.user_id),
@@ -4674,7 +4739,9 @@ const adapter = new class QQBotAdapter {
       at: messageMeta.atArray[messageMeta.atArray.length - 1] || '',
       atall: messageMeta.atall,
       atme: messageMeta.atme,
-      atbot: messageMeta.atbot
+      atbot: messageMeta.atbot,
+      /** 群名（官方事件不带，由 ensureGroupName 补拉后经 data.group 透出） */
+      get group_name() { return this.group?.group_name || this.group?.name || '' }
     }
 
     await this.rememberReceivedMessageRef(data)
