@@ -2,6 +2,7 @@ db
 test
 data
 .workbuddy-ai/
+.workbuddy/
 .vscode
 templates
 **/test.js
