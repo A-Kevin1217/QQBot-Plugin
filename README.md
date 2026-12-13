@@ -46,7 +46,8 @@ pnpm install                # 让依赖版本对上
 1. 转发消息改为渲染成图片,需要安装`ws-plugin`
 2. `#QQBot设置转换开启`配合`#ws绑定`实现互通数据
 3. `#QQBotDAU` and `#QQBotDAUpro`
-4. `Model/template/groupIncreaseMsg_default.js`中`自定义入群发送主动消息`
+4. 入群消息不再内置：适配器只把进群事件标准化（`notice.group.increase` / `member.increase`，带 `user_id`、`sender`、`member`、`openid`、`avatar`、`group_openid`），
+   进群欢迎/验证的文案与发送策略由 Yunzai 插件自行实现（适配器只提供 `e.reply(msg)` / `e.group.sendMsg(msg)`）
 5. `config/QQBot.yaml`中使用以下自定义模版,如果设置了全局md会优先使用自定义模版,配合`e.toQQBotMD = true`将特定消息`转换`成md,亦可在`全局md模式下`通过`e.toQQBotMD = false`将特定消息`不转换`成md
    - 方法1: 直接修改`config/QQBot.yaml` **(推荐)**
      ```yml

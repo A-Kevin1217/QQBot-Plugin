@@ -5122,6 +5122,7 @@ const adapter = new class QQBotAdapter {
         group_id: event.group_id
       }, msg, replyEventId ? { event_id: replyEventId } : {})
       await this.refreshGroupBotState(id, data.group_id)
+      data.group_id = `${id}${this.sep}${event.group_id}`
       data.group = this.pickGroup(id, data.group_id)
       if (replyEventId) {
         const sendMsg = data.group.sendMsg
@@ -5132,6 +5133,9 @@ const adapter = new class QQBotAdapter {
       }
       if (data.user_id) {
         data.member = this.pickMember(id, data.group_id, data.user_id)
+      }
+      if (['increase', 'member.increase'].includes(data.sub_type)) {
+        this.fillGroupIncreaseEvent(id, data, event)
       }
 
       if (['decrease', 'member.decrease'].includes(data.sub_type) && data.user_id) {
@@ -5171,21 +5175,8 @@ const adapter = new class QQBotAdapter {
         break
       case 'member.increase':
         if (event.notice_type === 'group') {
+          // 进群欢迎/验证等业务逻辑不在适配器里实现：只补标准字段并交给插件系统处理。
           Bot[data.self_id].dau.setDau('group_increase', data)
-          const path = join(process.cwd(), 'plugins', 'QQBot-Plugin', 'Model', 'template', 'groupIncreaseMsg.js')
-          if (fs.existsSync(path)) {
-            import(`file://${path}`).then(i => i.default).then(async i => {
-              let msg
-              if (typeof i === 'function') {
-                msg = await i(`${data.self_id}${this.sep}${event.group_id}`, `${data.self_id}${this.sep}${data.user_id}`, data.self_id)
-              } else {
-                msg = i
-              }
-              if (msg?.length > 0) {
-                this.sendMsg(data, msg => data.bot.sdk.sendGroupMessage(event.group_id, adaptSendableForSDK(msg)), msg)
-              }
-            })
-          }
         }
         break
       case 'decrease':
@@ -5226,6 +5217,69 @@ const adapter = new class QQBotAdapter {
     } else {
       Bot.em(`${data.post_type}.${data.notice_type}.${data.sub_type}`, data)
     }
+  }
+
+  /**
+   * 补齐入群事件的「标准字段」，让 Yunzai 侧插件像在传统适配器上一样处理进群事件，
+   * 不需要知道 QQ 官方的 openid 细节。
+   *
+   * 官方 GROUP_MEMBER_ADD 只下发 group_openid + member_openid，没有昵称、头像、unionid；
+   * 这里在事件上提供：
+   * - user_id / sender / member（带 openid、头像 qlogo 兜底、unionid 缓存）
+   * - nick / nickname / username：官方进群事件不下发，留空，上层自行取头像或缓存
+   * - sub_type: 'increase'（Yunzai 兼容事件里已改写；原生 member.increase 保持原样）
+   * - raw_user_id / openid / adapter 标识（Bot.prepareEvent 会补 adapter_id/adapter_name）
+   * - union_group_openid（跨应用群标识，官方 2026-11-16 新增）
+   */
+  fillGroupIncreaseEvent (id, data, event) {
+    const groupOpenid = event.group_id || data.raw_group_id
+    const memberOpenid = data.raw_user_id || event.user_id || event.raw?.d?.member_openid || ''
+    const appid = Bot[id]?.info?.appid || id
+    const cachedMember = memberOpenid ? this.findCachedMemberById(id, data.group_id, memberOpenid) : undefined
+    const cachedFriend = memberOpenid ? Bot[id]?.fl?.get?.(`${id}${this.sep}${memberOpenid}`) : undefined
+    const nickname = cachedMember?.nickname || cachedMember?.card || cachedFriend?.nickname || ''
+    const avatar = cachedMember?.avatar
+      || (memberOpenid ? `https://q.qlogo.cn/qqapp/${appid}/${memberOpenid}/0` : '')
+
+    data.raw_group_id ||= groupOpenid
+    data.group_openid ||= groupOpenid
+    data.openid ||= memberOpenid
+    data.raw_user_id ||= memberOpenid
+    data.nickname ||= nickname
+    data.nick ||= nickname
+    data.avatar ||= avatar
+    data.sender = {
+      ...cachedFriend,
+      ...data.sender,
+      user_id: data.user_id,
+      raw_user_id: memberOpenid,
+      nickname: data.sender?.nickname || nickname,
+      card: data.sender?.card || nickname,
+      avatar
+    }
+    data.member = {
+      ...cachedMember,
+      ...data.member,
+      user_id: data.user_id,
+      raw_user_id: memberOpenid,
+      openid: memberOpenid,
+      nickname: data.member?.nickname || nickname,
+      card: data.member?.card || nickname,
+      avatar
+    }
+  }
+
+  /** 按 openid 在成员表里回查缓存成员（开 QQ 号转换时键可能是转换后的 user_id） */
+  findCachedMemberById (id, group_id, openid) {
+    const memberMap = Bot[id]?.gml?.get?.(group_id)
+    if (!memberMap) return undefined
+    const direct = memberMap.get(`${id}${this.sep}${openid}`) || memberMap.get(openid)
+    if (direct) return direct
+    if (typeof memberMap.values !== 'function') return undefined
+    for (const member of memberMap.values()) {
+      if (member?.raw_user_id === openid || member?.openid === openid || member?.member_openid === openid) return member
+    }
+    return undefined
   }
 
   async makeGroupJoinRequest(id, event) {
