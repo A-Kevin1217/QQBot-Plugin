@@ -1,3 +1,5 @@
+import { isImageCompressAllowed } from '../lib/imageCompressFlag.js'
+
 function normalizeMessageItem (item) {
   return item && typeof item === 'object' ? { ...item } : { type: 'text', text: item }
 }
@@ -132,7 +134,7 @@ async function prepareMarkdownImages (adapter, data, msg) {
     .filter(item => item.input)
 
   const results = new Map()
-  await Promise.all(images.map(async ({ index, input }) => {
+  await Promise.all(images.map(async ({ item, index, input }) => {
     try {
       const motionPhoto = await inspectMotionPhoto(input)
       if (motionPhoto.isMotionPhoto) {
@@ -145,7 +147,11 @@ async function prepareMarkdownImages (adapter, data, msg) {
         return
       }
 
-      results.set(index, await adapter.makeMarkdownImage(data, input))
+      // 段上的 compress 标记不一定在 input 里（data-only 段会被 getImageInput 拆掉），
+      // 所以在这里按原始段判定，再通过 options 交给适配器。
+      results.set(index, await adapter.makeMarkdownImage(data, input, undefined, {
+        compress: isImageCompressAllowed(item)
+      }))
     } catch (err) {
       Bot.makeLog?.('error', [`第${index + 1}张图片处理失败`, err], data.self_id)
       results.set(index, { des: '图片加载失败', url: '' })

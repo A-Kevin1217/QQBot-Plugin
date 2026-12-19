@@ -160,6 +160,12 @@ pnpm install                # 让依赖版本对上
 24. 单聊和群聊富媒体已接入官方分片上传接口：分片会按平台下发配置自动重试，整轮失败默认重新申请上传任务 2 次；群聊 Markdown 默认开启图片转存结果校验，遇到 `304010` 或 `40034004` 时会保留原图片地址并退避重发 3 次。HTTP(S) 图片直链不会重新托管到图床。
 25. 群消息会把 `author.member_role` 完整映射到 `e.role/e.member_role`、`e.sender` 和 `e.member`，同时提供 `is_owner/is_admin/is_member`；机器人群内状态会自动缓存到 `e.group.bot_state`，并提供 `bot_member_openid/bot_joined_at/bot_allow_proactive_msg/bot_recv_msg_setting`。可通过 `e.group.refreshBotState()` 或 `Bot.refreshGroupBotState(group_openid)` 主动刷新。
 26. 官方 2026-11-21 适配：私聊发送没有自带被动上下文时，自动回填该用户最近一条消息的 `msg_id` 作为被动回复——群消息发送者可被私聊回复（需好友关系且 user_openid 必须是该群消息发送者，60 分钟内有效，与群内回复共用次数上限）；机器人开发者（机器人账号管理员）担任群主/管理员的群，单条群消息被动回复上限由 5 次提升至 50 次。被动回复失败（次数用尽/过期/越权/非好友 40054004 等官方错误码）会自动摘掉上下文转主动消息重发。
+27. 图片是否压缩可以由发送方插件按图片决定：给 image 段带上 `data.compress = false`（或段上 `compress: false`）后，这一张图在普通图片与 Markdown 两条链路都按原图发送，不降质也不限边长。不标记则默认允许压缩，`imageLength` / Markdown 边长限制照常生效；关闭压缩后若超出平台转存限制，发送可能报 `304010`。
+    ```js
+    const img = segment.image(buffer)
+    img.data = { compress: false } // 或 img.compress = false
+    e.reply(img)
+    ```
 
 ## 安装教程
 

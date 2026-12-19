@@ -50,6 +50,7 @@ import {
   IMG_DIR
 } from './lib/media.js'
 import { prepareMarkdownImageBytes } from './lib/markdownImageBytes.js'
+import { isImageCompressAllowed } from './lib/imageCompressFlag.js'
 import {
   detectMediaImageContentType,
   normalizeMediaImageName,
@@ -1133,12 +1134,16 @@ const adapter = new class QQBotAdapter {
     }
   }
 
-  async makeMarkdownImage(data, file, summary = '图片') {
+  async makeMarkdownImage(data, file, summary = '图片', options = {}) {
     const imageData = !Buffer.isBuffer(file) && file && typeof file === 'object' ? file : {}
     const imageMeta = imageData.data && typeof imageData.data === 'object' ? imageData.data : imageData
     const source = imageMeta.url || imageMeta.file || file
     const externalUrl = getExternalImageUrl(source)
     summary = imageMeta.summary ?? imageData.summary ?? summary
+    // 发送方插件可给这一张图标 compress: false，跳过限边长/降质。
+    // options.compress 由 prepareMarkdownImages 从原始段读出（data-only 段会丢段级标记），
+    // 直接传段进来时则回退到从 imageData 上读。
+    const compressAllowed = options.compress ?? isImageCompressAllowed(imageData)
 
     let buffer
     let image
@@ -1154,7 +1159,7 @@ const adapter = new class QQBotAdapter {
       // 这里不再复用 compressImage：它按 `imageLength` 阈值降质，对这张 11MB 的卡片只会降到
       // q85 约 2.4MB —— 体积下来了，5439px 的边长一点没动，平台照样拒。markdown 路径需要的是
       // 先限边长再降质。
-      const prepped = await this.#prepareMarkdownImageBytes(data, buffer)
+      const prepped = await this.#prepareMarkdownImageBytes(data, buffer, { compress: compressAllowed })
       if (prepped?.buffer) {
         buffer = prepped.buffer
         // 有平台素材库引用/公网图床地址就直接用，不再绕本地服务 —— 发送时平台要能拿到图。
@@ -1851,8 +1856,14 @@ const adapter = new class QQBotAdapter {
     return messages
   }
 
-  async compressImage(data, file) {
+  async compressImage(data, file, segment) {
     try {
+      // 发送方插件可以按图片 opt-out：图片段标 compress: false 时原图直出（Motion Photo 探测也跳过）
+      if (!isImageCompressAllowed(segment)) {
+        Bot.makeLog('debug', ['图片段标记不压缩，按原图发送'], data.self_id)
+        return file
+      }
+
       const motionPhoto = await inspectMotionPhoto(file)
       if (motionPhoto.isMotionPhoto) {
         Bot.makeLog('info', ['检测到 Motion Photo，跳过图片压缩', {
@@ -2068,8 +2079,14 @@ const adapter = new class QQBotAdapter {
    *
    * @returns {Promise<{buffer?: Buffer, url?: string, file?: string}|null>}
    */
-  async #prepareMarkdownImageBytes (data, buffer) {
+  async #prepareMarkdownImageBytes (data, buffer, options = {}) {
     if (!Buffer.isBuffer(buffer) || !buffer.length) return null
+    // 发送方插件通过图片段上的 compress: false 声明这张图不压缩：原图直出，不限边长也不降质；
+    // 是否发得出去由平台转存结果决定（超限时平台会报 304010）。
+    if (options.compress === false) {
+      Bot.makeLog('debug', ['插件指定不压缩，markdown 图片按原图处理', { size: `${buffer.length} B` }], data.self_id)
+      return null
+    }
     if (!sharp) {
       Bot.makeLog('debug', ['sharp 不可用，markdown 图片跳过尺寸处理'], data.self_id)
       return null
@@ -2139,7 +2156,7 @@ const adapter = new class QQBotAdapter {
           }
           break
         case 'image':
-          if (i.file) i.file = await this.compressImage(data, i.file)
+          if (i.file) i.file = await this.compressImage(data, i.file, i)
           if (message.some(s => sendType.includes(s.type))) {
             messages.push(message)
             message = []
